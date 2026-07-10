@@ -1,0 +1,6 @@
+config_treescan_empty_s0.yml
+config_treescan_shuffled_s0.yml
+config_treescan_real_s0.yml
+config_treescan_real_uponly_s0.yml
+config_cudalstm_a_s0.yml
+config_cudalstm_b_s0.yml

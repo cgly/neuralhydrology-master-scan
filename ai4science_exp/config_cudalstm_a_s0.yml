@@ -1,0 +1,55 @@
+experiment_name: ai4s_cudalstm_a_s0
+run_dir: /Users/rafael/Documents/topoIDEAs/experiments/ai4science/runs
+data_dir: /Users/rafael/Downloads/hydroEXP/LamaH-CE-daily/raw
+model: cudalstm
+head: regression
+hidden_size: 256
+output_dropout: 0.4
+dataset: lamah_a
+static_attributes:
+  - area_calc
+  - elev_mean
+  - slope_mean
+loss: NSE
+batch_size: 256
+train_basin_file: /Users/rafael/Documents/topoIDEAs/experiments/ai4science/basins_donau.txt
+validation_basin_file: /Users/rafael/Documents/topoIDEAs/experiments/ai4science/basins_donau.txt
+test_basin_file: /Users/rafael/Documents/topoIDEAs/experiments/ai4science/basins_donau.txt
+
+train_start_date: "01/01/1981"
+train_end_date: "30/09/2000"
+validation_start_date: "01/10/2000"
+validation_end_date: "30/09/2003"
+test_start_date: "01/10/2003"
+test_end_date: "31/12/2017"
+
+dynamic_inputs:
+  - prec
+  - 2m_temp_mean
+  - 2m_temp_max
+  - 2m_temp_min
+  - surf_net_solar_rad_mean
+  - surf_net_therm_rad_mean
+  - surf_press
+  - 10m_wind_u
+  - 10m_wind_v
+  - total_et
+target_variables:
+  - qobs
+
+optimizer: Adam
+learning_rate:
+  0: 0.001
+  15: 0.0005
+epochs: 25
+seq_length: 365
+predict_last_n: 1
+clip_gradient_norm: 1.0
+device: mps
+validate_every: 5
+validate_n_random_basins: 859
+metrics:
+  - NSE
+  - KGE
+save_weights_every: 25
+seed: 0
