@@ -54,5 +54,5 @@ validate_n_random_basins: 859
 metrics:
   - NSE
   - KGE
-save_weights_every: 25
+save_weights_every: 5
 seed: 0
