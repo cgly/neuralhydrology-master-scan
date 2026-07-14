@@ -695,6 +695,14 @@ class Config(object):
         return self._cfg.get("tree_scan_downstream", True)
 
     @property
+    def tree_scan_area_weighted(self) -> bool:
+        """If True, the upstream tree scan uses the mass-balance convex combination
+        r_v = l_v*h_v + sum(w_e * decay * r_c) with area-ratio weights w_e = A_total(up)/A_total(down)
+        and local ratio l_v (requires an 'area_calc' column in tree_static_attributes_file).
+        Default False reproduces the uniform-sum scan."""
+        return self._cfg.get("tree_scan_area_weighted", False)
+
+    @property
     def tree_static_attributes_file(self) -> Optional[Path]:
         """CSV with per-station static attributes for TreeScanLSTM (id column + attribute columns).
 

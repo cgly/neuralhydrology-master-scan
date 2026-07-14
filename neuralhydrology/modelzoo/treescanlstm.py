@@ -124,6 +124,21 @@ def _edge_levels(edge_index: np.ndarray, n_nodes: int, upstream: bool) -> np.nda
     return np.asarray([depth[int(source)] for source in edge_index[0]], dtype=np.int64)
 
 
+def subtree_total_areas(edge_index: np.ndarray, local_areas: np.ndarray) -> np.ndarray:
+    """Total upstream area per node: local intermediate area summed over the full subtree.
+
+    Computed bottom-up in the same level order as the upstream scan, so every source's
+    subtotal is final before it is added to its target."""
+    totals = local_areas.astype(np.float64).copy()
+    if edge_index.size == 0:
+        return totals
+    levels = _edge_levels(edge_index, len(local_areas), upstream=True)
+    for level in range(levels.min(), levels.max() + 1):
+        selected = levels == level
+        np.add.at(totals, edge_index[1][selected], totals[edge_index[0][selected]])
+    return totals
+
+
 class _TreeScan(nn.Module):
     """One directed selective-SSM scan over the river tree (the Idea-2 core).
 
@@ -145,9 +160,14 @@ class _TreeScan(nn.Module):
         self.attr_to_delta = nn.Linear(max(n_edge_attributes, 1), hidden_size)
         self.a_log = nn.Parameter(torch.zeros(hidden_size))
 
-    def forward(self, states, edge_source, edge_target, edge_level, edge_attributes):
-        """states: [batch, n_nodes, hidden]; returns routed states of the same shape."""
-        routed = states
+    def forward(self, states, edge_source, edge_target, edge_level, edge_attributes,
+                edge_weight=None, node_weight=None):
+        """states: [batch, n_nodes, hidden]; returns routed states of the same shape.
+
+        With ``node_weight`` (local ratio l_v) and ``edge_weight`` (area ratio w_e) the
+        recurrence becomes the mass-balance convex combination
+        ``r_v = l_v*h_v + sum_c w_e * decay_e * r_c``; without them it is the uniform sum."""
+        routed = states if node_weight is None else states * node_weight.view(1, -1, 1)
         if edge_source.numel() == 0:
             return routed
         for level in range(int(edge_level.min()), int(edge_level.max()) + 1):
@@ -159,7 +179,10 @@ class _TreeScan(nn.Module):
             incoming = routed[:, sources]
             delta = F.softplus(self.state_to_delta(incoming) + self.attr_to_delta(edge_attributes[selected]))
             decay = torch.exp(-delta * torch.exp(self.a_log))
-            routed = routed.index_add(1, targets, decay * incoming)
+            contribution = decay * incoming
+            if edge_weight is not None:
+                contribution = contribution * edge_weight[selected].view(1, -1, 1)
+            routed = routed.index_add(1, targets, contribution)
         return routed
 
 
@@ -182,7 +205,8 @@ class TreeScanLSTM(BaseModel):
     cfg : Config
         The run configuration.
     """
-    module_parts = ['encoder', 'upstream_scan', 'downstream_scan', 'upstream_out', 'downstream_out', 'head']
+    module_parts = ['encoder', 'upstream_scan', 'downstream_scan', 'upstream_out', 'downstream_out',
+                    'upstream_gate', 'downstream_gate', 'head']
 
     def __init__(self, cfg: Config):
         super(TreeScanLSTM, self).__init__(cfg=cfg)
@@ -205,9 +229,30 @@ class TreeScanLSTM(BaseModel):
             raise ValueError("Number of target variables must be a multiple of the number of stations.")
         self._n_out_per_station = self.output_size // self.n_stations
 
+        # mass-balance area weights for the upstream scan (tree_scan_area_weighted)
+        if cfg.tree_scan_area_weighted:
+            local_areas = self._load_station_areas(cfg)
+            total_areas = subtree_total_areas(edge_index, local_areas)
+            edge_weight = (total_areas[edge_index[0]] / total_areas[edge_index[1]]).astype(np.float32)
+            local_weight = (local_areas / total_areas).astype(np.float32)
+            # append first-order mixing variables as (z-scored) edge attributes for the delta nets
+            area_features = np.stack([np.log(edge_weight + 1e-8),
+                                      np.log(total_areas[edge_index[0]].astype(np.float32) + 1e-8)], axis=1)
+            if area_features.size:
+                mean = area_features.mean(axis=0, keepdims=True)
+                std = area_features.std(axis=0, keepdims=True)
+                std[std == 0] = 1.0
+                area_features = (area_features - mean) / std
+            edge_attributes = np.concatenate([edge_attributes, area_features.astype(np.float32)], axis=1)
+        else:
+            edge_weight = np.ones(edge_index.shape[1], dtype=np.float32)
+            local_weight = np.ones(self.n_stations, dtype=np.float32)
+
         self.register_buffer("edge_source", torch.from_numpy(edge_index[0]))
         self.register_buffer("edge_target", torch.from_numpy(edge_index[1]))
         self.register_buffer("edge_attributes", torch.from_numpy(edge_attributes))
+        self.register_buffer("edge_weight_up", torch.from_numpy(edge_weight))
+        self.register_buffer("local_weight_up", torch.from_numpy(local_weight))
         self.register_buffer("edge_level_up", torch.from_numpy(_edge_levels(edge_index, self.n_stations, upstream=True)))
         self.register_buffer("edge_level_down", torch.from_numpy(_edge_levels(edge_index, self.n_stations, upstream=False)))
 
@@ -223,8 +268,27 @@ class TreeScanLSTM(BaseModel):
         self.downstream_out = nn.Linear(cfg.hidden_size, cfg.hidden_size)
         self.downstream_scale = nn.Parameter(torch.zeros(1))
 
+        # per-station fusion gates conditioned on static attributes (constant 0.5 when no statics)
+        gate_in = max(self.n_static, 1)
+        self.upstream_gate = nn.Sequential(nn.Linear(gate_in, 16), nn.Tanh(), nn.Linear(16, 1))
+        self.downstream_gate = nn.Sequential(nn.Linear(gate_in, 16), nn.Tanh(), nn.Linear(16, 1))
+
         self.dropout = nn.Dropout(p=cfg.output_dropout)
         self.head = get_head(cfg=cfg, n_in=cfg.hidden_size, n_out=self._n_out_per_station)
+
+    def _load_station_areas(self, cfg: Config) -> np.ndarray:
+        """Raw per-station intermediate catchment areas (area_calc) for the mass-balance weights."""
+        if cfg.tree_static_attributes_file is None:
+            raise ValueError("tree_scan_area_weighted requires tree_static_attributes_file with an "
+                             "'area_calc' column (e.g. LamaH Catchment_attributes.csv).")
+        table = pd.read_csv(cfg.tree_static_attributes_file, sep=None, engine="python")
+        id_col = _find_column(table.columns, _GAUGE_COLUMNS)
+        area_col = _find_column(table.columns, ["area_calc", "area_gov", "area"])
+        table.index = [str(int(value)) for value in table[id_col]]
+        areas = table.loc[self._stations, area_col].astype(float).to_numpy()
+        if (areas <= 0).any() or np.isnan(areas).any():
+            raise ValueError("tree_scan_area_weighted: station areas must be positive and non-NaN.")
+        return areas
 
     def _load_static_features(self, cfg: Config) -> np.ndarray:
         """Load per-station static attributes from tree_static_attributes_file, z-scored across stations.
@@ -290,16 +354,26 @@ class TreeScanLSTM(BaseModel):
         encoder_output, _ = self.encoder(encoder_input)
         hidden = encoder_output.reshape(batch_size, self.n_stations, seq_length, -1)
 
+        # per-station fusion gates from (constant) static attributes
+        if self.n_static > 0:
+            gate_input = self.static_features
+        else:
+            gate_input = torch.zeros(self.n_stations, 1, device=self.upstream_scale.device,
+                                     dtype=self.upstream_scale.dtype)
+        gate_up = torch.sigmoid(self.upstream_gate(gate_input)).view(1, self.n_stations, 1)
+        gate_down = torch.sigmoid(self.downstream_gate(gate_input)).view(1, self.n_stations, 1)
+
         # tree scans, vectorized over (batch, time)
         flat = hidden.permute(0, 2, 1, 3).reshape(batch_size * seq_length, self.n_stations, -1)
         fused = flat
         routed_up = self.upstream_scan(flat, self.edge_source, self.edge_target, self.edge_level_up,
-                                       self.edge_attributes)
-        fused = fused + self.upstream_scale * self.upstream_out(routed_up)
+                                       self.edge_attributes,
+                                       edge_weight=self.edge_weight_up, node_weight=self.local_weight_up)
+        fused = fused + self.upstream_scale * gate_up * self.upstream_out(routed_up)
         if self.cfg.tree_scan_downstream:
             routed_down = self.downstream_scan(flat, self.edge_target, self.edge_source, self.edge_level_down,
                                                self.edge_attributes)
-            fused = fused + self.downstream_scale * self.downstream_out(routed_down)
+            fused = fused + self.downstream_scale * gate_down * self.downstream_out(routed_down)
 
         fused = fused.reshape(batch_size, seq_length, self.n_stations, -1)
         prediction = self.head(self.dropout(fused))
