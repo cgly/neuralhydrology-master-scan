@@ -5,6 +5,7 @@ import xarray
 
 from neuralhydrology.datasetzoo import lamah
 from neuralhydrology.datasetzoo.basedataset import BaseDataset
+from neuralhydrology.datautils import utils as datautils
 from neuralhydrology.utils.config import Config
 
 
@@ -80,6 +81,16 @@ class LamaHStacked(BaseDataset):
         self._stations = [str(int(value)) for value in edges[gauge_col]]
         self._sub_dataset = cfg.dataset.lower().replace("_stacked", "")
 
+        if cfg.stacked_scaler_basin_file is None:
+            self._scaler_stations = self._stations
+        else:
+            self._scaler_stations = datautils.load_basin_file(cfg.stacked_scaler_basin_file)
+            missing = sorted(set(self._scaler_stations) - set(self._stations))
+            if missing:
+                raise ValueError(
+                    "stacked_scaler_basin_file contains stations that are absent from river_edges_file: "
+                    f"{missing}")
+
         if cfg.static_attributes:
             raise ValueError(
                 "LamaHStacked does not support static_attributes: a single virtual basin has no "
@@ -148,3 +159,85 @@ class LamaHStacked(BaseDataset):
             for name, value in attributes.loc[station].items():
                 stacked[f"{name}#{station}"] = value
         return pd.DataFrame(stacked, index=self.basins)
+
+    def _setup_normalization(self, xr: xarray.Dataset):
+        """Calculate LamaH-style shared scalers for stacked time-series features.
+
+        In the standard LamaH dataset, a base feature such as ``prec`` is one xarray
+        variable with dimensions ``basin`` and ``date``. Consequently, BaseDataset
+        computes one mean/std from all training basins and timesteps.
+
+        In this stacked dataset, the same values are stored in separate variables
+        (``prec#71``, ``prec#72``, ...). BaseDataset's default implementation would
+        therefore calculate one scaler per station. Here we pool all station-specific
+        variables belonging to the same base feature and assign the shared statistics
+        back to every station column. Set ``stacked_scaler_basin_file`` to the
+        standard LamaH training basin file and use the same training period to obtain
+        the same statistics; if it is omitted, all stations are used to fit the scaler.
+        """
+        feature_center = xr.mean(skipna=True)
+        feature_scale = xr.std(skipna=True)
+
+        station_set = set(self._stations)
+        scaler_station_set = set(self._scaler_stations)
+        grouped_features = {}
+        for feature in xr.data_vars:
+            base, separator, station = feature.rpartition("#")
+            if separator and station in station_set:
+                grouped_features.setdefault(base, []).append(feature)
+
+        pooled_values = {}
+        for base, features in grouped_features.items():
+            scaler_features = [feature for feature in features if feature.rpartition("#")[2] in scaler_station_set]
+            if not scaler_features:
+                raise ValueError(f"No scaler stations are available for stacked feature '{base}'.")
+            values = xr[scaler_features].to_array(dim="stacked_station_feature")
+            pooled_values[base] = values
+            center = values.mean(skipna=True)
+            scale = values.std(skipna=True)
+            for feature in features:
+                feature_center[feature] = center
+                feature_scale[feature] = scale
+
+        # Apply custom normalization with the same semantics as BaseDataset, but a
+        # base name applies jointly to all of its station-specific stacked columns.
+        for configured_feature, specifications in self.cfg.custom_normalization.items():
+            if configured_feature in grouped_features:
+                features = grouped_features[configured_feature]
+                values = pooled_values[configured_feature]
+            elif configured_feature in xr.data_vars:
+                features = [configured_feature]
+                values = xr[configured_feature]
+            else:
+                raise KeyError(f"Custom normalization feature '{configured_feature}' is not available in the data.")
+
+            for key, value in specifications.items():
+                if key == "centering":
+                    if value is None or value.lower() == "none":
+                        center = 0.0
+                    elif value.lower() == "median":
+                        center = values.median(skipna=True)
+                    elif value.lower() == "min":
+                        center = values.min(skipna=True)
+                    elif value.lower() == "mean":
+                        center = values.mean(skipna=True)
+                    else:
+                        raise ValueError(f"Unknown centering method {value}")
+                    for feature in features:
+                        feature_center[feature] = center
+                elif key == "scaling":
+                    if value is None or value.lower() == "none":
+                        scale = 1.0
+                    elif value.lower() == "minmax":
+                        scale = values.max(skipna=True) - values.min(skipna=True)
+                    elif value.lower() == "std":
+                        scale = values.std(skipna=True)
+                    else:
+                        raise ValueError(f"Unknown scaling method {value}")
+                    for feature in features:
+                        feature_scale[feature] = scale
+                else:
+                    raise ValueError("Unknown dict key. Use 'centering' and/or 'scaling' for each feature.")
+
+        self.scaler["xarray_feature_center"] = feature_center
+        self.scaler["xarray_feature_scale"] = feature_scale

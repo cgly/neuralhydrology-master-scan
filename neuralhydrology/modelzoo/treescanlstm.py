@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from neuralhydrology.modelzoo.basemodel import BaseModel
 from neuralhydrology.modelzoo.head import get_head
+from neuralhydrology.datautils import utils as datautils
 from neuralhydrology.utils.config import Config
 
 _GAUGE_COLUMNS = ["gauge_id", "id", "ID"]
@@ -291,10 +292,16 @@ class TreeScanLSTM(BaseModel):
         return areas
 
     def _load_static_features(self, cfg: Config) -> np.ndarray:
-        """Load per-station static attributes from tree_static_attributes_file, z-scored across stations.
+        """Load static attributes with the same normalization as standard LamaH.
 
         Static attributes of the virtual stacked basin cannot use the standard basin-attribute
-        pipeline (no cross-basin variance), so they are loaded here as model constants."""
+        pipeline (no cross-basin variance), so they are loaded here as model constants.
+
+        Standard LamaH sorts attribute names, computes pandas column means and sample
+        standard deviations (``ddof=1``) across training basins, and only then casts the
+        normalized values to float32. ``stacked_scaler_basin_file`` selects the same
+        training stations used by standard LamaH; if omitted, all graph stations are used.
+        """
         if not cfg.tree_static_attributes:
             return np.empty((self.n_stations, 0), dtype=np.float32)
         if cfg.tree_static_attributes_file is None:
@@ -302,11 +309,26 @@ class TreeScanLSTM(BaseModel):
         table = pd.read_csv(cfg.tree_static_attributes_file, sep=None, engine="python")
         id_col = _find_column(table.columns, _GAUGE_COLUMNS)
         table.index = [str(int(value)) for value in table[id_col]]
-        features = table.loc[self._stations, cfg.tree_static_attributes].astype(float).to_numpy(dtype=np.float32)
-        mean = features.mean(axis=0, keepdims=True)
-        std = features.std(axis=0, keepdims=True)
-        std[std == 0] = 1.0
-        return (features - mean) / std
+        attribute_names = sorted(cfg.tree_static_attributes)
+        features = table.loc[self._stations, attribute_names].astype(float)
+
+        if cfg.stacked_scaler_basin_file is None:
+            scaler_stations = self._stations
+        else:
+            scaler_stations = datautils.load_basin_file(cfg.stacked_scaler_basin_file)
+            missing = sorted(set(scaler_stations) - set(table.index))
+            if missing:
+                raise ValueError(
+                    "stacked_scaler_basin_file contains stations that are missing from "
+                    f"tree_static_attributes_file: {missing}")
+        scaler_features = table.loc[scaler_stations, attribute_names].astype(float)
+
+        # Use exactly the same sanity checks and pandas defaults as BaseDataset.
+        datautils.attributes_sanity_check(scaler_features)
+        means = scaler_features.mean()
+        stds = scaler_features.std()  # pandas default ddof=1, identical to standard LamaH
+        normalized = (features - means) / stds
+        return normalized.to_numpy(dtype=np.float32)
 
     def _grouped_feature_names(self, names: List[str], label: str) -> List[List[str]]:
         """Split stacked feature names into per-station groups, validating station-major order."""

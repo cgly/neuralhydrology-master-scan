@@ -690,6 +690,17 @@ class Config(object):
         return self._cfg.get("river_edges_file", None)
 
     @property
+    def stacked_scaler_basin_file(self) -> Optional[Path]:
+        """Actual station IDs used to fit scalers for a stacked virtual basin.
+
+        This is separate from ``train_basin_file``, which contains only the virtual
+        basin identifier (for example ``stacked``). If omitted, all stations in
+        ``river_edges_file`` are used. Point it to the standard LamaH train-basin
+        file to reproduce the standard LamaH normalization statistics exactly.
+        """
+        return self._cfg.get("stacked_scaler_basin_file", None)
+
+    @property
     def tree_scan_downstream(self) -> bool:
         """If True (default), TreeScanLSTM adds a downstream (root-to-leaf) context scan."""
         return self._cfg.get("tree_scan_downstream", True)
